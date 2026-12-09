@@ -117,89 +117,102 @@ async function saveAttendanceReport({
     return null;
   }
 
-  const publicId = generatePublicReportId();
-  
-  const existingReport = await dbPool.query(
-  `
-    SELECT public_id
-    FROM attendance_reports
-    WHERE zoom_uuid = $1
-    LIMIT 1;
-  `,
-  [meetingUuid]
-);
-
-if (existingReport.rows.length > 0) {
-  console.log('Report already exists for this Zoom UUID. Skipping duplicate save.');
-  return existingReport.rows[0];
-}
-
-  const result = await dbPool.query(
+  if (!meetingUuid) throw new Error('Zoom meeting UUID missing');
+  const client = await dbPool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [meetingUuid]);
+    const publicId = generatePublicReportId();
+    
+    const existingReport = await client.query(
     `
-      INSERT INTO attendance_reports (
-        public_id,
-        report_date,
-        report_date_short,
-        session_name,
-        zoom_meeting_id,
-        zoom_uuid,
-        topic,
-        start_time,
-        end_time,
-        timezone,
-        participant_count,
-        time_wise_report,
-        name_wise_report,
-        final_report,
-        whatsapp_sent
-      )
-      VALUES (
-        $1, $2, $3, $4, $5,
-        $6, $7, $8, $9, $10,
-        $11, $12, $13, $14, $15
-      )
-      RETURNING id, public_id;
+      SELECT public_id
+      FROM attendance_reports
+      WHERE zoom_uuid = $1
+      LIMIT 1;
     `,
-    [
-      publicId,
-      config.reportDate,
-      config.reportDateShort,
-      config.sessionName,
-      meetingId,
-      meetingUuid,
-      topic,
-      config.startTime,
-      config.endTime,
-      config.timezone,
-      participantRows.length,
-      timeWiseReport,
-      nameWiseReport,
-      finalReport,
-      whatsappSent,
-    ]
+    [meetingUuid]
   );
-
-  for (const row of participantRows) {
-    await dbPool.query(
+  
+  if (existingReport.rows.length > 0) {
+    console.log('Report already exists for this Zoom UUID. Skipping duplicate save.');
+    await client.query('COMMIT');
+    return { ...existingReport.rows[0], isNew: false };
+  }
+  
+    const result = await client.query(
       `
-        INSERT INTO attendance_records (
-          report_public_id,
-          participant_name,
-          join_time,
-          duration_minutes
+        INSERT INTO attendance_reports (
+          public_id,
+          report_date,
+          report_date_short,
+          session_name,
+          zoom_meeting_id,
+          zoom_uuid,
+          topic,
+          start_time,
+          end_time,
+          timezone,
+          participant_count,
+          time_wise_report,
+          name_wise_report,
+          final_report,
+          whatsapp_sent
         )
-        VALUES ($1, $2, $3, $4);
+        VALUES (
+          $1, $2, $3, $4, $5,
+          $6, $7, $8, $9, $10,
+          $11, $12, $13, $14, $15
+        )
+        RETURNING id, public_id;
       `,
       [
         publicId,
-        row.name,
-        row.firstJoinTime.toFormat('HH:mm'),
-        row.totalDurationMinutes,
+        config.reportDate,
+        config.reportDateShort,
+        config.sessionName,
+        meetingId,
+        meetingUuid,
+        topic,
+        config.startTime,
+        config.endTime,
+        config.timezone,
+        participantRows.length,
+        timeWiseReport,
+        nameWiseReport,
+        finalReport,
+        whatsappSent,
       ]
     );
+  
+    for (const row of participantRows) {
+      await client.query(
+        `
+          INSERT INTO attendance_records (
+            report_public_id,
+            participant_name,
+            join_time,
+            duration_minutes
+          )
+          VALUES ($1, $2, $3, $4);
+        `,
+        [
+          publicId,
+          row.name,
+          row.firstJoinTime.toFormat('HH:mm'),
+          row.totalDurationMinutes,
+        ]
+      );
+    }
+  
+    await client.query('COMMIT');
+    return { ...result.rows[0], isNew: true };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
   }
-
-  return result.rows[0];
 }
 
 async function getZoomAccessToken() {
@@ -629,6 +642,40 @@ async function sendWhatsAppMessage(text) {
   console.log(JSON.stringify(response.data));
 }
 
+
+async function sendAttendanceEmail({ config, topic, meetingUuid, finalReport, reportUrl }) {
+  const from = (process.env.EMAIL_REPORT_FROM || '').trim();
+  const to = (process.env.EMAIL_REPORT_TO || '').split(',').map(value => value.trim()).filter(Boolean);
+  if (!process.env.RESEND_API_KEY || !from || !to.length) {
+    throw new Error('Email configuration is incomplete');
+  }
+
+  const response = await axios.post('https://api.resend.com/emails', {
+    from,
+    to,
+    subject: `${topic} Attendance Report - ${config.reportDate}`,
+    text: [
+      'Hare Krishna!',
+      '',
+      finalReport,
+      '',
+      'View saved report (login required): ' + reportUrl,
+      '',
+      'Your servant,',
+      'ISKCON Reading Bhakti Steps',
+    ].join('\n'),
+  }, {
+    timeout: 20000,
+    headers: {
+      Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+      'Content-Type': 'application/json',
+      'Idempotency-Key': 'attendance-' + crypto.createHash('sha256').update(meetingUuid).digest('hex'),
+    },
+  });
+
+  console.log('Attendance email accepted by Resend:', response.data.id);
+}
+
 async function processMeetingEndedEvent(body) {
   const meeting = body.payload.object;
 
@@ -693,51 +740,50 @@ async function processMeetingEndedEvent(body) {
   console.log(finalReport);
   console.log('');
 
-  let whatsappSent = false;
+  const savedReport = await saveAttendanceReport({
+    config,
+    meetingId: meetingIdFromZoom,
+    meetingUuid,
+    topic,
+    participantRows,
+    timeWiseReport,
+    nameWiseReport,
+    finalReport,
+    whatsappSent: false,
+  });
 
-  if (isDailyJapaMeeting) {
-    try {
-      await sendWhatsAppMessage('```\n' + finalReport + '\n```');
-      whatsappSent = true;
-    } catch (error) {
-      console.error('WhatsApp send failed, but report will still be saved');
-
-      if (error.response) {
-        console.error('Status:', error.response.status);
-        console.error('Response:', JSON.stringify(error.response.data, null, 2));
-      } else {
-        console.error(error.message);
-      }
-    }
-  } else {
-    console.log('WhatsApp skipped because this is not Daily Zoom Japa');
+  if (!savedReport) {
+    console.error('Report not saved; automatic notifications skipped');
+    return;
   }
 
-  try {
-    const savedReport = await saveAttendanceReport({
-      config,
-      meetingId: meetingIdFromZoom,
-      meetingUuid,
-      topic,
-      participantRows,
-      timeWiseReport,
-      nameWiseReport,
-      finalReport,
-      whatsappSent,
-    });
+  const baseUrl = (process.env.PUBLIC_BASE_URL ||
+    'https://zoom-whatsapp-report-production.up.railway.app').replace(/\/+$/, '');
+  const reportUrl = `${baseUrl}/admin/reports/${savedReport.public_id}`;
+  console.log('Attendance report available:', reportUrl);
 
-    if (savedReport) {
-      const baseUrl =
-        process.env.PUBLIC_BASE_URL ||
-        'https://zoom-whatsapp-report-production.up.railway.app';
+  if (!isDailyJapaMeeting || !savedReport.isNew) {
+    console.log('Automatic notifications skipped: non-Japa meeting or existing report');
+    return;
+  }
 
-      const reportUrl = `${baseUrl}/admin/reports/${savedReport.public_id}`;
-
-      console.log('Attendance report saved successfully');
-      console.log('Report URL:', reportUrl);
+  if (process.env.EMAIL_REPORT_ENABLED === 'true') {
+    try {
+      await sendAttendanceEmail({ config, topic, meetingUuid, finalReport, reportUrl });
+    } catch (error) {
+      console.error('Attendance email failed:', error.response?.status || '', error.response?.data?.message || error.message);
     }
-  } catch (error) {
-    console.error('Failed to save attendance report:', error.message);
+  }
+
+  if (process.env.WHATSAPP_REPORT_ENABLED === 'true') {
+    try {
+      if (process.env.META_WHATSAPP_TOKEN && process.env.META_PHONE_NUMBER_ID && process.env.WHATSAPP_REPORT_TO) {
+        await sendWhatsAppMessage('\x60\x60\x60\n' + finalReport + '\n\x60\x60\x60');
+        await dbPool.query('UPDATE attendance_reports SET whatsapp_sent = TRUE WHERE public_id = $1', [savedReport.public_id]);
+      }
+    } catch (error) {
+      console.error('WhatsApp send failed:', error.message);
+    }
   }
 }
 
