@@ -1,0 +1,2 @@
+# Bhakti Steps integration
+Requires admin login and BHAKTI_ZOOM_EXPORT_SECRET (same strong value as Bhakti Steps backend, never mobile). Open a saved configured Daily Zoom Japa report, click Bhakti Steps import export, copy the signed envelope, paste it in Leadership Centre > Zoom Japa and explicitly match participants. No production report or automatic transfer is triggered. The export excludes Zoom meeting identifiers and is no-store. Do not share exported envelopes outside authorised operators. Use test data first.
