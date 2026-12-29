@@ -1693,6 +1693,7 @@ app.get('/admin/reports/:publicId', requireLogin, async (req, res) => {
 
             <div class="actions">
               <a class="button" href="/admin/reports/${report.public_id}/download">Download .txt</a>
+              <a class="button secondary" href="/admin/reports/${report.public_id}/bhakti-export" target="_blank" rel="noopener noreferrer">Bhakti Steps import export</a>
               <button type="button" onclick="copyReport()">Copy WhatsApp Report</button>
               <a class="button secondary" href="/admin/reports">Back</a>
             </div>
@@ -1744,6 +1745,30 @@ app.get('/admin/reports/:publicId', requireLogin, async (req, res) => {
   } catch (error) {
     console.error('Failed to load report:', error.message);
     return res.status(500).send('Failed to load report');
+  }
+});
+
+app.get('/admin/reports/:publicId/bhakti-export', requireLogin, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!dbPool) return res.status(503).send('Database unavailable');
+  if (!process.env.BHAKTI_ZOOM_EXPORT_SECRET || process.env.BHAKTI_ZOOM_EXPORT_SECRET.length < 32) {
+    return res.status(503).send('Bhakti Steps export is not configured');
+  }
+  if (!/^[a-f0-9]{24}$/.test(req.params.publicId)) return res.status(400).send('Invalid report');
+  try {
+    const found = await dbPool.query('SELECT public_id, report_date, timezone, topic, zoom_meeting_id FROM attendance_reports WHERE public_id=$1', [req.params.publicId]);
+    if (!found.rows.length) return res.status(404).send('Report not found');
+    const records = await dbPool.query('SELECT participant_name, duration_minutes FROM attendance_records WHERE report_public_id=$1 ORDER BY id ASC', [req.params.publicId]);
+    const { signedJapaExport } = require('./bhakti-japa-export');
+    const exported = signedJapaExport(found.rows[0], records.rows, {
+      secret:process.env.BHAKTI_ZOOM_EXPORT_SECRET,
+      meetingId:process.env.DAILY_JAPA_MEETING_ID,
+      topic:process.env.DAILY_JAPA_TOPIC,
+    });
+    // Plain text so an authorised operator can copy the envelope into the app.
+    return res.type('text/plain').send(JSON.stringify(exported));
+  } catch (_) {
+    return res.status(400).send('Unable to export this Daily Zoom Japa report');
   }
 });
 
